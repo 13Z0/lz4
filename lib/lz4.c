@@ -998,6 +998,12 @@ LZ4_FORCE_INLINE int LZ4_match8(const void* p, const void* q)
         && (LZ4_read32((const BYTE*)p + 4) == LZ4_read32((const BYTE*)q + 4));
 }
 
+/* LZ4_EXCEEDS() : op + length > limit, presuming op <= limit.
+ * With 32-bit pointers, op + length could wrap around the address space (dst near its top, such as a stack buffer) :
+ * compares sizes instead. 64-bit : length isn't parenthesized, so that its terms are added to op one by one (unchanged code) */
+#define LZ4_EXCEEDS(op, length, limit) \
+    ((sizeof(void*) == 4) ? (assert((op) <= (limit)), (size_t)((limit) - (op)) < (size_t)(length)) : ((op) + length > (limit)))
+
 /* state of an extDict compression which resumes in prefix mode (see LZ4_compress_generic()) */
 typedef struct {
     const BYTE* ip;   /* end of a match : resumes at the test of the next position */
@@ -1209,11 +1215,11 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
         {   unsigned const litLength = (unsigned)(ip - anchor);
             token = op++;
             if ((outputDirective == limitedOutput) &&  /* Check output buffer overflow */
-                (unlikely(op + litLength + (2 + 1 + LASTLITERALS) + (litLength/255) > olimit)) ) {
+                (unlikely(LZ4_EXCEEDS(op, litLength + (2 + 1 + LASTLITERALS) + (litLength/255), olimit))) ) {
                 return 0;   /* cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine */
             }
             if ((outputDirective == fillOutput) &&
-                (unlikely(op + (litLength+240)/255 /* litlen */ + litLength /* literals */ + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */ > olimit))) {
+                (unlikely(LZ4_EXCEEDS(op, (litLength+240)/255 /* litlen */ + litLength /* literals */ + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */, olimit)))) {
                 op--;
                 goto _last_literals;
             }
@@ -1282,7 +1288,7 @@ _next_match:
             }
 
             if ((outputDirective) &&    /* Check output buffer overflow */
-                (unlikely(op + (1 + LASTLITERALS) + (matchCode+240)/255 > olimit)) ) {
+                (unlikely(LZ4_EXCEEDS(op, (1 + LASTLITERALS) + (matchCode+240)/255, olimit))) ) {
                 if (outputDirective == fillOutput) {
                     /* Match description too long : reduce it */
                     U32 newMatchCode = 15 /* in token */ - 1 /* to avoid needing a zero byte */ + ((U32)(olimit - op) - 1 - LASTLITERALS) * 255;
@@ -1419,7 +1425,7 @@ _last_literals:
     /* Encode Last Literals */
     {   size_t lastRun = (size_t)(iend - anchor);
         if ( (outputDirective) &&  /* Check output buffer overflow */
-            (op + lastRun + 1 + ((lastRun+255-RUN_MASK)/255) > olimit)) {
+            LZ4_EXCEEDS(op, lastRun + 1 + ((lastRun+255-RUN_MASK)/255), olimit)) {
             if (outputDirective == fillOutput) {
                 /* adapt lastRun to fill 'dst' */
                 assert(olimit >= op);
@@ -1471,7 +1477,7 @@ LZ4_FORCE_INLINE int LZ4_compress_generic(
                  LZ4_stream_t_internal* const cctx,
                  const char* const src,
                  char* const dst,
-                 int srcSize,
+                 const int srcSize,
                  int *inputConsumed, /* only written when outputDirective == fillOutput */
                  const int dstCapacity,
                  const limitedOutput_directive outputDirective,
@@ -1485,16 +1491,6 @@ LZ4_FORCE_INLINE int LZ4_compress_generic(
 
     if ((U32)srcSize > (U32)LZ4_MAX_INPUT_SIZE) { return 0; }  /* Unsupported srcSize, too large (or negative) */
     if (outputDirective != notLimited && dstCapacity <= 0) return 0;  /* no room, or negative capacity : nothing can be written */
-    if ((sizeof(void*) == 4) && (outputDirective != notLimited)) {
-        /* output checks compare op + length with olimit, and op + length stays below dst + LZ4_compressBound(srcSize).
-         * With 32-bit pointers, this sum can pass the end of the address space (dst near its top, such as a stack buffer) :
-         * then fail (limitedOutput), or compress less (fillOutput) */
-        size_t const room = (size_t)0 - (uptrval)dst;   /* up to the top of the address space */
-        if (room < (size_t)LZ4_COMPRESSBOUND(srcSize)) {
-            if ((outputDirective == limitedOutput) || (room < 16)) return 0;
-            srcSize = (int)((room - 16) / 256 * 255);   /* LZ4_compressBound(srcSize) <= room */
-        }
-    }
     if (srcSize == 0) {   /* src == NULL supported if srcSize == 0 */
         DEBUGLOG(5, "Generating an empty block");
         assert(dst != NULL);
