@@ -24,6 +24,20 @@ BIG=$FPREFIX-big;      datagen -g5M -P70 > $BIG     # several 4 MB blocks
 REF=$FPREFIX-ref.lz4;  lz4 -q -f $SRC $REF
 BAD=$FPREFIX-bad.lz4;  cp $REF $BAD                 # wrong content checksum
 printf '\377' | dd of=$BAD bs=1 seek=$(($(wc -c < $REF) - 1)) conv=notrunc 2> /dev/null
+case "$(uname)" in MINGW*|MSYS*)   # DIAGNOSTIC (temporary) : copies of a just written file, by cp and by cat
+    cp --version | head -1
+    echo "DIAG sparse flag REF : $(fsutil sparse queryflag "$(cygpath -w "$PWD/$REF")" 2>&1)"
+    echo "DIAG sparse flag SRC : $(fsutil sparse queryflag "$(cygpath -w "$PWD/$SRC")" 2>&1)"
+    n_cp=0; n_cat=0; n_ns=0; n_dg=0
+    for i in $(seq 40); do
+        lz4 -q -f $SRC $FPREFIX-d.lz4; cp $FPREFIX-d.lz4 $FPREFIX-d1; cmp -s $FPREFIX-d.lz4 $FPREFIX-d1 || n_cp=$((n_cp+1))
+        lz4 -q -f $SRC $FPREFIX-e.lz4; cat $FPREFIX-e.lz4 > $FPREFIX-e1; cmp -s $FPREFIX-e.lz4 $FPREFIX-e1 || n_cat=$((n_cat+1))
+        lz4 -q -f --no-sparse $SRC $FPREFIX-f.lz4; cp $FPREFIX-f.lz4 $FPREFIX-f1; cmp -s $FPREFIX-f.lz4 $FPREFIX-f1 || n_ns=$((n_ns+1))
+        datagen -g10KB -s$i > $FPREFIX-g; cp $FPREFIX-g $FPREFIX-g1; cmp -s $FPREFIX-g $FPREFIX-g1 || n_dg=$((n_dg+1))
+    done
+    echo "DIAG corrupted copies out of 40 : cp of lz4 output=$n_cp ; cat of lz4 output=$n_cat ; cp of --no-sparse lz4 output=$n_ns ; cp of datagen output=$n_dg"
+    ;;
+esac
 mkdir $FPREFIX-bin   # lz4c : legacy commands, selected by the name of the tested executable
 LZ4=$(command -v lz4)
 cp "$LZ4" "$FPREFIX-bin/lz4c${LZ4##*/lz4}"
