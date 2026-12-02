@@ -102,9 +102,6 @@
 #ifndef LZ4_STATIC_LINKING_ONLY
 #  define LZ4_STATIC_LINKING_ONLY
 #endif
-#ifdef LZ4LIB_VISIBILITY
-#  define LZ4_CUSTOM_VISIBILITY   /* public functions may be static : see LZ4_SEPARATE_FUNCTION */
-#endif
 #include "lz4.h"
 /* see also "memory routines" below */
 
@@ -145,18 +142,6 @@
 #    define LZ4_FORCE_NOINLINE static __attribute__((noinline))
 #  else
 #    define LZ4_FORCE_NOINLINE static
-#  endif
-#endif
-
-/* LZ4_SEPARATE_FUNCTION : not inlined, and compiled as if called from elsewhere :
- * interprocedural optimizations don't change its code (calling convention, arguments).
- * `used` would keep it even when its public caller is discarded : not with a custom LZ4LIB_VISIBILITY,
- * which may make public functions static (such as an import into the Linux kernel) */
-#ifndef LZ4_SEPARATE_FUNCTION
-#  if (defined(__GNUC__) || defined(__clang__)) && !defined(LZ4_CUSTOM_VISIBILITY)
-#    define LZ4_SEPARATE_FUNCTION static __attribute__((noinline, used))
-#  else
-#    define LZ4_SEPARATE_FUNCTION LZ4_FORCE_NOINLINE
 #  endif
 #endif
 
@@ -1016,6 +1001,12 @@ LZ4_FORCE_INLINE int LZ4_match8(const void* p, const void* q)
         && (LZ4_read32((const BYTE*)p + 4) == LZ4_read32((const BYTE*)q + 4));
 }
 
+/* LZ4_EXCEEDS() : op + length > limit, presuming op <= limit.
+ * With 32-bit pointers, op + length could wrap around the address space (dst near its top, such as a stack buffer) :
+ * compares sizes instead. 64-bit : length isn't parenthesized, so that its terms are added to op one by one (unchanged code) */
+#define LZ4_EXCEEDS(op, length, limit) \
+    ((sizeof(void*) == 4) ? (assert((op) <= (limit)), (size_t)((limit) - (op)) < (size_t)(length)) : ((op) + length > (limit)))
+
 /* state of an extDict compression which resumes in prefix mode (see LZ4_compress_generic()) */
 typedef struct {
     const BYTE* ip;   /* end of a match : resumes at the test of the next position */
@@ -1227,11 +1218,11 @@ LZ4_FORCE_INLINE int LZ4_compress_generic_validated(
         {   unsigned const litLength = (unsigned)(ip - anchor);
             token = op++;
             if ((outputDirective == limitedOutput) &&  /* Check output buffer overflow */
-                (unlikely(op + litLength + (2 + 1 + LASTLITERALS) + (litLength/255) > olimit)) ) {
+                (unlikely(LZ4_EXCEEDS(op, litLength + (2 + 1 + LASTLITERALS) + (litLength/255), olimit))) ) {
                 return 0;   /* cannot compress within `dst` budget. Stored indexes in hash table are nonetheless fine */
             }
             if ((outputDirective == fillOutput) &&
-                (unlikely(op + (litLength+240)/255 /* litlen */ + litLength /* literals */ + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */ > olimit))) {
+                (unlikely(LZ4_EXCEEDS(op, (litLength+240)/255 /* litlen */ + litLength /* literals */ + 2 /* offset */ + 1 /* token */ + MFLIMIT - MINMATCH /* min last literals so last match is <= end - MFLIMIT */, olimit)))) {
                 op--;
                 goto _last_literals;
             }
@@ -1300,7 +1291,7 @@ _next_match:
             }
 
             if ((outputDirective) &&    /* Check output buffer overflow */
-                (unlikely(op + (1 + LASTLITERALS) + (matchCode+240)/255 > olimit)) ) {
+                (unlikely(LZ4_EXCEEDS(op, (1 + LASTLITERALS) + (matchCode+240)/255, olimit))) ) {
                 if (outputDirective == fillOutput) {
                     /* Match description too long : reduce it */
                     U32 newMatchCode = 15 /* in token */ - 1 /* to avoid needing a zero byte */ + ((U32)(olimit - op) - 1 - LASTLITERALS) * 255;
@@ -1437,7 +1428,7 @@ _last_literals:
     /* Encode Last Literals */
     {   size_t lastRun = (size_t)(iend - anchor);
         if ( (outputDirective) &&  /* Check output buffer overflow */
-            (op + lastRun + 1 + ((lastRun+255-RUN_MASK)/255) > olimit)) {
+            LZ4_EXCEEDS(op, lastRun + 1 + ((lastRun+255-RUN_MASK)/255), olimit)) {
             if (outputDirective == fillOutput) {
                 /* adapt lastRun to fill 'dst' */
                 assert(olimit >= op);
@@ -1587,16 +1578,6 @@ int LZ4_compress_fast_extState(void* state, const char* source, char* dest, int 
     return LZ4_compress_fast_extState_fastReset(s, source, dest, inputSize, maxOutputSize, acceleration);
 }
 
-/* LZ4_outputMayWrap() :
- * 32-bit only : output checks compare op + length with olimit, and op + length stays below dst + LZ4_compressBound(srcSize).
- * This sum can pass the end of the address space when dst is near its top (such as a stack buffer).
- * Tested by thin public functions, out of the functions holding inlined compressors :
- * code added there changes their register allocation, hence their speed */
-static int LZ4_outputMayWrap(const char* dst, int srcSize)
-{
-    return (sizeof(void*) == 4) & ((size_t)0 - (uptrval)dst < (size_t)LZ4_COMPRESSBOUND(srcSize));   /* & : both parameters stay referenced (MSVC C4100) */
-}
-
 /**
  * LZ4_compress_fast_extState_fastReset() :
  * A variant of LZ4_compress_fast_extState().
@@ -1606,7 +1587,7 @@ static int LZ4_outputMayWrap(const char* dst, int srcSize)
  * (see comment in lz4.h on LZ4_resetStream_fast() for a definition of
  * "correctly initialized").
  */
-LZ4_SEPARATE_FUNCTION int LZ4_compress_fastReset_unguarded(void* state, const char* src, char* dst, int srcSize, int dstCapacity, int acceleration)
+int LZ4_compress_fast_extState_fastReset(void* state, const char* src, char* dst, int srcSize, int dstCapacity, int acceleration)
 {
     LZ4_stream_t_internal* const ctx = &((LZ4_stream_t*)state)->internal_donotuse;
     acceleration = LZ4_clampAcceleration(acceleration);
@@ -1617,12 +1598,6 @@ LZ4_SEPARATE_FUNCTION int LZ4_compress_fastReset_unguarded(void* state, const ch
     } else {
         return LZ4_compress_fastReset_generic(ctx, src, dst, srcSize, dstCapacity, limitedOutput, acceleration);
     }
-}
-
-int LZ4_compress_fast_extState_fastReset(void* state, const char* src, char* dst, int srcSize, int dstCapacity, int acceleration)
-{
-    if (LZ4_outputMayWrap(dst, srcSize)) return 0;
-    return LZ4_compress_fastReset_unguarded(state, src, dst, srcSize, dstCapacity, acceleration);
 }
 
 
@@ -1661,7 +1636,7 @@ static int LZ4_compress_destSize_extState_internal(LZ4_stream_t* state, const ch
     acceleration = LZ4_clampAcceleration(acceleration);
 
     if (targetDstSize >= LZ4_compressBound(*srcSizePtr)) {  /* compression success is guaranteed */
-        return LZ4_compress_fastReset_unguarded(state, src, dst, *srcSizePtr, targetDstSize, acceleration);   /* dst holds LZ4_compressBound(srcSize) : no guard needed */
+        return LZ4_compress_fast_extState_fastReset(state, src, dst, *srcSizePtr, targetDstSize, acceleration);
     } else {
         if (*srcSizePtr < LZ4_64Klimit) {
             return LZ4_compress_generic(&state->internal_donotuse, src, dst, *srcSizePtr, srcSizePtr, targetDstSize, fillOutput, byU16, noDict, noDictIssue, acceleration);
@@ -1670,17 +1645,7 @@ static int LZ4_compress_destSize_extState_internal(LZ4_stream_t* state, const ch
     }   }
 }
 
-/* 32-bit : reduces *srcSizePtr, so that LZ4_compressBound(*srcSizePtr) fits below the end of the address space
- * (see LZ4_outputMayWrap()) */
-static void LZ4_destSize_limitInput(const char* dst, int* srcSizePtr)
-{
-    if (LZ4_outputMayWrap(dst, *srcSizePtr)) {
-        size_t const room = (size_t)0 - (uptrval)dst;
-        *srcSizePtr = (room > 16) ? (int)((room - 16) / 256 * 255) : 0;   /* LZ4_compressBound(*srcSizePtr) <= room */
-    }
-}
-
-LZ4_SEPARATE_FUNCTION int LZ4_compress_destSize_extState_unguarded(void* state, const char* src, char* dst, int* srcSizePtr, int targetDstSize, int acceleration)
+int LZ4_compress_destSize_extState(void* state, const char* src, char* dst, int* srcSizePtr, int targetDstSize, int acceleration)
 {
     int const r = LZ4_compress_destSize_extState_internal((LZ4_stream_t*)state, src, dst, srcSizePtr, targetDstSize, acceleration);
     /* clean the state on exit */
@@ -1688,14 +1653,8 @@ LZ4_SEPARATE_FUNCTION int LZ4_compress_destSize_extState_unguarded(void* state, 
     return r;
 }
 
-int LZ4_compress_destSize_extState(void* state, const char* src, char* dst, int* srcSizePtr, int targetDstSize, int acceleration)
-{
-    LZ4_destSize_limitInput(dst, srcSizePtr);
-    return LZ4_compress_destSize_extState_unguarded(state, src, dst, srcSizePtr, targetDstSize, acceleration);
-}
 
-
-LZ4_SEPARATE_FUNCTION int LZ4_compress_destSize_unguarded(const char* src, char* dst, int* srcSizePtr, int targetDstSize)
+int LZ4_compress_destSize(const char* src, char* dst, int* srcSizePtr, int targetDstSize)
 {
     int result;
 #if (LZ4_HEAPMODE)
@@ -1711,12 +1670,6 @@ LZ4_SEPARATE_FUNCTION int LZ4_compress_destSize_unguarded(const char* src, char*
     FREEMEM(ctx);
 #endif
     return result;
-}
-
-int LZ4_compress_destSize(const char* src, char* dst, int* srcSizePtr, int targetDstSize)
-{
-    LZ4_destSize_limitInput(dst, srcSizePtr);
-    return LZ4_compress_destSize_unguarded(src, dst, srcSizePtr, targetDstSize);
 }
 
 
@@ -1940,7 +1893,7 @@ static void LZ4_clampTable(LZ4_stream_t_internal* cctx, U32 lowIdx)
 }
 
 
-LZ4_SEPARATE_FUNCTION int LZ4_compress_fast_continue_unguarded (LZ4_stream_t* LZ4_stream,
+int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
                                 const char* source, char* dest,
                                 int inputSize, int maxOutputSize,
                                 int acceleration)
@@ -2026,15 +1979,6 @@ LZ4_SEPARATE_FUNCTION int LZ4_compress_fast_continue_unguarded (LZ4_stream_t* LZ
         streamPtr->dictSize = (U32)inputSize;
         return result;
     }
-}
-
-int LZ4_compress_fast_continue (LZ4_stream_t* LZ4_stream,
-                                const char* source, char* dest,
-                                int inputSize, int maxOutputSize,
-                                int acceleration)
-{
-    if (LZ4_outputMayWrap(dest, inputSize)) return 0;
-    return LZ4_compress_fast_continue_unguarded(LZ4_stream, source, dest, inputSize, maxOutputSize, acceleration);
 }
 
 
