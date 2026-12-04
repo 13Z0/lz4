@@ -4,6 +4,7 @@
 #   part 2 : lz4 -b -T1 on silesia, levels 3 6 9 12 ; output check, levels 1-12
 # usage : sh tests/bench_9700k_hcpa.sh /path/to/silesia.tar [workdir]
 #   CCS="gcc-13 clang-18" (default : gcc clang) ; ROUNDS=5 (default 3) ; CORE=3 (default 2) ; PARTS="1" (default "1 2")
+#   LEVELS="9" (default : 3 6 9 in part 1, 3 6 9 12 in part 2 ; the output check always covers levels 1-12)
 # needs : python3, g++ (memory capture), perf (optional : instruction counts), zstd (optional : dictionary training)
 set -e
 SILESIA=${1:?usage : sh tests/bench_9700k_hcpa.sh /path/to/silesia.tar [workdir]}
@@ -13,7 +14,7 @@ case $WORK in /*) ;; *) WORK=$PWD/$WORK ;; esac
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 CCS=${CCS:-"gcc clang"}; ROUNDS=${ROUNDS:-3}; CORE=${CORE:-2}; PARTS=${PARTS:-"1 2"}
 BASE=84e059af   # dev
-NEW=f7c522cc    # lz4hc: pattern analysis compiled out of levels 3-8, and only for long runs at level 9
+NEW=3e226a0e    # lz4hc: pattern analysis compiled out of levels 3-8, and only for runs >= 24 bytes at level 9
 PIN=""; command -v taskset >/dev/null 2>&1 && PIN="taskset -c $CORE"
 PERF=""; perf stat -e instructions true >/dev/null 2>&1 && PERF=1
 mkdir -p "$WORK/bin" "$WORK/data"
@@ -159,7 +160,7 @@ one() {   # bin pages level mode -> "instr MB/s size"
         $PIN "$1" "$2" $3 $4 "$D/dict16k" > "$WORK/po"; echo "0 $(cut -d' ' -f2 < "$WORK/po") $(cut -d' ' -f1 < "$WORK/po")"
     fi
 }
-for cc in $CCS; do for p in cc1 py; do [ -s "$D/$p.pages" ] || continue; for m in 0 1; do for l in 3 6 9; do
+for cc in $CCS; do for p in cc1 py; do [ -s "$D/$p.pages" ] || continue; for m in 0 1; do for l in ${LEVELS:-3 6 9}; do
     : > "$WORK/acc"; r=0
     while [ $r -lt "$ROUNDS" ]; do
         for c in $BASE $NEW; do echo "$(name $c) $(one "$WORK/bin/zram_${cc}_$c" "$D/$p.pages" $l $m)" >> "$WORK/acc"; done; r=$((r+1))
@@ -178,7 +179,7 @@ for cc in $CCS; do for l in 1 2 3 4 5 6 7 8 9 10 11 12; do
     [ "$a" = "$b" ] || [ $l = 9 ] || echo "!! $cc -$l : output differs from dev (expected at level 9 only)"
 done; done
 speed() { $PIN "$1" -b"$2" -i3 -T1 "$SILESIA" 2>&1 | tr '\r' '\n' | grep "MB/s" | tail -1 | sed 's/.*), *\([0-9.]*\) MB\/s.*/\1/'; }
-for cc in $CCS; do for l in 3 6 9 12; do
+for cc in $CCS; do for l in ${LEVELS:-3 6 9 12}; do
     lo=""; ln=""; r=0
     while [ $r -lt "$ROUNDS" ]; do lo="$lo $(speed "$WORK/bin/lz4_${cc}_$BASE" $l)"; ln="$ln $(speed "$WORK/bin/lz4_${cc}_$NEW" $l)"; r=$((r+1)); done
     echo "$cc $l |$lo |$ln" | awk -F'|' '{ split($1, h, " "); no = split($2, o, " "); nn = split($3, w, " ");
