@@ -990,7 +990,7 @@ typedef enum { rep_untested, rep_not, rep_confirmed } repeat_state_e;
  * following the chain costs less than measuring segments.
  * Levels without it compile it out : its code slows down the search loop. */
 typedef enum { pa_off, pa_longRuns, pa_all } patternAnalysis_e;
-#define LZ4HC_PA_RUN_MIN 32
+#define LZ4HC_PA_RUN_MIN 24
 
 /* LZ4HC_sparsestChain() :
  * A longer match must also match at every position of the current one (at @matchIndex, @longest bytes).
