@@ -70,46 +70,78 @@ echo "== cpu : $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)"
 for cc in $CCS; do echo "== $cc : $($cc --version | head -1)"; done
 
 case " $PARTS " in *" 1 "*)
-# process memory : anonymous rw pages, same-filled pages left out (zram stores them apart)
+# process memory : anonymous rw pages, same-filled pages left out (zram stores them apart).
+# dump.py runs the workload itself : with Yama ptrace_scope=1 (Ubuntu), only a descendant's memory can be read.
 cat > "$WORK/dump.py" <<'EOF'
-import sys
-pid, out, maxp = sys.argv[1], sys.argv[2], int(sys.argv[3])
-pages = []
-with open('/proc/%s/mem' % pid, 'rb', 0) as mem:
-    for line in open('/proc/%s/maps' % pid):
-        f = line.split()
-        if f[1] != 'rw-p' or (len(f) > 5 and not f[5].startswith(('[heap', '[stack', '[anon'))): continue
-        lo, hi = (int(x, 16) for x in f[0].split('-'))
-        for a in range(lo, hi, 4096):
-            try: mem.seek(a); p = mem.read(4096)
-            except OSError: continue
-            if len(p) == 4096 and p != p[:8] * 512: pages.append(p)
+import sys, os, signal, subprocess, time
+out, maxp, kind = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+CPP = r"""#include <bits/stdc++.h>
+#include <regex>
+template<int N> struct T { std::map<std::string,std::vector<T<N-1>>> m; int f(){ std::regex r("a+b"); return std::regex_match("aab", r) + (int)m.size(); } };
+template<> struct T<0> { int f(){return 0;} };
+int g(){ T<6> t; return t.f(); }
+"""
+PYW = r"""
+import ast, glob, time, sys
+fs = sorted(glob.glob(sys.prefix + '/lib*/python3*/**/*.py', recursive=True))[:400]
+t = []
+for f in fs:
+    try: t.append(ast.parse(open(f, encoding='utf-8', errors='replace').read()))
+    except Exception: pass
+print('ready', flush=True); time.sleep(120)
+"""
+def find_child(ppid, comm):
+    for d in os.listdir('/proc'):
+        if not d.isdigit(): continue
+        try: st = open('/proc/%s/stat' % d).read()
+        except OSError: continue
+        if st[st.index('(') + 1:st.rindex(')')] == comm and int(st[st.rindex(')') + 2:].split()[1]) == ppid: return int(d)
+    return None
+def dump(pid):
+    pages = []
+    with open('/proc/%d/mem' % pid, 'rb', 0) as mem:
+        for line in open('/proc/%d/maps' % pid):
+            f = line.split()
+            if f[1] != 'rw-p' or (len(f) > 5 and not f[5].startswith(('[heap', '[stack', '[anon'))): continue
+            lo, hi = (int(x, 16) for x in f[0].split('-'))
+            for a in range(lo, hi, 4096):
+                try: mem.seek(a); p = mem.read(4096)
+                except OSError: continue
+                if len(p) == 4096 and p != p[:8] * 512: pages.append(p)
+    return pages
+pages = None
+if kind == 'cc1':
+    src = out + '.cpp'; open(src, 'w').write(CPP)
+    for delay in (1.2, 0.6, 0.3):   # cc1plus must still run after the delay
+        g = subprocess.Popen(['g++', '-O2', '-std=c++17', '-c', src, '-o', os.devnull])
+        pid = None
+        for i in range(200):
+            time.sleep(0.02); pid = find_child(g.pid, 'cc1plus')
+            if pid: break
+        if pid:
+            time.sleep(delay)
+            try: os.kill(pid, signal.SIGSTOP)
+            except ProcessLookupError: pid = None
+        if pid:
+            try: pages = dump(pid)
+            finally: os.kill(pid, signal.SIGCONT)
+        g.wait()
+        if pages: break
+else:
+    w = subprocess.Popen([sys.executable, '-c', PYW], stdout=subprocess.PIPE, text=True)
+    try:
+        w.stdout.readline(); pages = dump(w.pid)
+    finally:
+        w.kill(); w.wait()
+if not pages: sys.exit('%s : no memory captured' % kind)
 step = max(1, len(pages) // maxp)
 sel = pages[::step][:maxp]; rest = pages[step // 2::step]
 open(out, 'wb').write(b''.join(sel)); open(out + '.train', 'wb').write(b''.join(rest[:300]))
 print('%s : %d pages kept of %d' % (out.split('/')[-1], len(sel), len(pages)))
 EOF
 D=$WORK/data
-if [ ! -s "$D/cc1.pages" ]; then
-    printf '#include <bits/stdc++.h>\n#include <regex>\ntemplate<int N> struct T { std::map<std::string,std::vector<T<N-1>>> m; int f(){ std::regex r("a+b"); return std::regex_match("aab", r) + (int)m.size(); } };\ntemplate<> struct T<0> { int f(){return 0;} };\nint g(){ T<6> t; return t.f(); }\n' > "$D/big.cpp"
-    g++ -O2 -std=c++17 -c "$D/big.cpp" -o /dev/null & GPP=$!
-    i=0; CC1=""; while [ $i -lt 50 ] && [ -z "$CC1" ]; do sleep 0.1; CC1=$(pgrep -n cc1plus || true); i=$((i+1)); done
-    sleep 1.2; CC1=$(pgrep -n cc1plus || true)
-    [ -n "$CC1" ] && { kill -STOP $CC1; python3 "$WORK/dump.py" $CC1 "$D/cc1.pages" 4096; kill -CONT $CC1; }
-    wait $GPP || true
-fi
-if [ ! -s "$D/py.pages" ]; then
-    python3 -c "
-import ast, glob, time, sys
-fs = sorted(glob.glob(sys.prefix + '/lib*/python3*/**/*.py', recursive=True))[:1500]
-t = []
-for f in fs:
-    try: t.append(ast.parse(open(f, encoding='utf-8', errors='replace').read()))
-    except Exception: pass
-print('ready', flush=True); time.sleep(60)" > "$D/py.log" & PY=$!
-    i=0; while [ $i -lt 600 ] && ! grep -q ready "$D/py.log" 2>/dev/null; do sleep 0.1; i=$((i+1)); done
-    python3 "$WORK/dump.py" $PY "$D/py.pages" 4096; kill $PY
-fi
+[ -s "$D/cc1.pages" ] || python3 "$WORK/dump.py" "$D/cc1.pages" 4096 cc1
+[ -s "$D/py.pages" ] || python3 "$WORK/dump.py" "$D/py.pages" 4096 py
 if [ ! -s "$D/dict16k" ]; then
     cat "$D"/*.train > "$D/train.all"
     if command -v zstd >/dev/null 2>&1; then
