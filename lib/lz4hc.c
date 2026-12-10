@@ -715,7 +715,7 @@ LZ4MID_countMatch(const BYTE* ip, U32 ipIndex, U32 pos, const BYTE* matchlimit,
  * - maxOutputSize >= 1
  * - dst is valid
  */
-static int LZ4MID_compress (
+LZ4_FORCE_INLINE int LZ4MID_compress_internal (
     LZ4HC_CCtx_internal* const ctx,
     const char* const src,
     char* const dst,
@@ -876,6 +876,42 @@ _lz4mid_last_literals:
     assert((char*)op - dst <= maxOutputSize);
     assert((char*)op - dst < INT_MAX);
     return (int)((char*)op - dst);
+}
+
+LZ4_FORCE_NOINLINE int LZ4MID_compress_noDict (
+    LZ4HC_CCtx_internal* const ctx,
+    const char* const src,
+    char* const dst,
+    int* srcSizePtr,
+    int const maxOutputSize,
+    const limitedOutput_directive limit)
+{
+    return LZ4MID_compress_internal(ctx, src, dst, srcSizePtr, maxOutputSize, limit, noDictCtx);
+}
+
+LZ4_FORCE_NOINLINE int LZ4MID_compress_dictCtx (
+    LZ4HC_CCtx_internal* const ctx,
+    const char* const src,
+    char* const dst,
+    int* srcSizePtr,
+    int const maxOutputSize,
+    const limitedOutput_directive limit)
+{
+    return LZ4MID_compress_internal(ctx, src, dst, srcSizePtr, maxOutputSize, limit, usingDictCtxHc);
+}
+
+static int LZ4MID_compress (
+    LZ4HC_CCtx_internal* const ctx,
+    const char* const src,
+    char* const dst,
+    int* srcSizePtr,
+    int const maxOutputSize,
+    const limitedOutput_directive limit,
+    const dictCtx_directive dict)
+{
+    if (dict == noDictCtx)
+        return LZ4MID_compress_noDict(ctx, src, dst, srcSizePtr, maxOutputSize, limit);
+    return LZ4MID_compress_dictCtx(ctx, src, dst, srcSizePtr, maxOutputSize, limit);
 }
 
 
