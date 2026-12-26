@@ -533,6 +533,14 @@ LZ4_memcpy_using_offset_base(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, con
 
 #if LZ4_FAST_DEC_LOOP
 
+#ifndef LZ4_DEC_PIPE_LOOP
+#  if (defined(__x86_64__) || defined(__aarch64__)) && (defined(__GNUC__) || defined(__clang__))
+#    define LZ4_DEC_PIPE_LOOP 1
+#  else
+#    define LZ4_DEC_PIPE_LOOP 0
+#  endif
+#endif
+
 /* LZ4_wildCopy64 is faster on aarch64, x86-64 and ppc64, but not on 32-bit x86.
  * On wasm, it depends on the host cpu (faster on Apple silicon, slower on x86-64) :
  * it's not enabled by default, but can be, with LZ4_FAST_DEC_LOOP, from the build command */
@@ -2267,6 +2275,17 @@ LZ4_FORCE_INLINE void LZ4_copy18(BYTE* dst, const BYTE* src)
     LZ4_memcpy(dst+16, src+16, 2);
 }
 
+#if LZ4_DEC_PIPE_LOOP
+LZ4_FORCE_INLINE size_t LZ4_extractLL(U32 token)
+{
+#  if defined(__BMI__)
+    return (size_t)__builtin_ia32_bextr_u32(token, 0x0404U);
+#  else
+    return (size_t)((token >> ML_BITS) & RUN_MASK);
+#  endif
+}
+#endif
+
 static int LZ4_decompress_safe_partial_withPrefix64k(const char* source, char* dest, int compressedSize, int targetOutputSize, int dstCapacity);
 
 LZ4_FORCE_INLINE int
@@ -2342,6 +2361,151 @@ LZ4_decompress_generic(
             DEBUGLOG(6, "move to safe decode loop");
             goto safe_decode;
         }
+#if LZ4_DEC_PIPE_LOOP
+        /* Software-pipelined fast loop for 64-bit little-endian CPUs (noDict / withPrefix64k, complete_input).
+         * Breaks the serial ip->token->ll->ip L1-load dependency chain by preloading the next two 8-byte
+         * windows [ip+3..ip+18] in parallel and extracting the next token in registers via cmov + shift. */
+        if ( (dict != usingExtDict) && (incompleteInput == complete_input) && LZ4_isLittleEndian() ) {
+            if ( ((oend - op) < 128) | ((iend - ip) < 48) ) {
+                goto safe_decode;
+            }
+            {   const BYTE* const fastIend = iend - 48;
+                const BYTE* const realFastOend = oend - 128;
+                const BYTE* const p1Oend = (dict == noDict)
+                    ? ( ((size_t)(op - lowPrefix) >= (64 KB)) ? op
+                      : ( ((size_t)(realFastOend - op) > ((64 KB) - (size_t)(op - lowPrefix)))
+                          ? (lowPrefix + (64 KB)) : realFastOend ) )
+                    : realFastOend;
+                U32 tok;
+                if ((dict == noDict) && unlikely(op >= p1Oend)) {
+                    goto pipe_handoff_p64k;
+                }
+                tok = *ip;
+                for (;;) {
+                    int rep;
+                    for (rep = 0; rep < 2; rep++) {
+                        U64 a0 = (U64)LZ4_read_ARCH(ip + 3);
+                        U64 a1 = (U64)LZ4_read_ARCH(ip + 11);
+                        const BYTE* const ip3 = ip + 3;
+                        __asm__("" : "+r"(a0), "+r"(a1));
+                        {   size_t const ll = LZ4_extractLL(tok);
+                            if (unlikely(ll == RUN_MASK)) goto pipe_long_lit;
+                            {   U64 const qa = ((signed char)tok < 0) ? a1 : a0;
+                                U32 tokNext = (U32)(qa >> ((ll << 3) & 63));
+                                const BYTE* const ipNext = ip3 + ll;
+                                __asm__("" : "+r"(tokNext));
+                                LZ4_memcpy(op, ip + 1, 16);
+                                op += ll;
+                                offset = LZ4_readLE16(ipNext - 2);
+                                match = op - offset;
+                                ml = (size_t)(tok & ML_MASK) + MINMATCH;
+                                ip = ipNext;
+                                if (unlikely(ml == ML_MASK + MINMATCH)) goto pipe_long_ml;
+                                if (unlikely(offset < 8)) goto pipe_small_off;
+                                if ((dict == noDict) && unlikely(match < lowPrefix)) goto _offset_error;
+                                LZ4_copy18(op, match);
+                                op += ml;
+                                tok = tokNext;
+                            }
+                        }
+                    }
+                    if (unlikely(ip >= fastIend)) goto safe_decode;
+                    if (unlikely(op >= p1Oend)) {
+                        if (dict == noDict) goto pipe_handoff_p64k;
+                        goto pipe_exit_oend;
+                    }
+                    continue;
+
+                pipe_reload:
+                    if (unlikely(ip >= fastIend)) goto safe_decode;
+                    if (unlikely(op >= p1Oend)) {
+                        if (dict == noDict) goto pipe_handoff_p64k;
+                        goto pipe_exit_oend;
+                    }
+                    tok = *ip;
+                    continue;
+
+                pipe_long_lit: {
+                    const BYTE* const tokenPos = ip;
+                    unsigned const tk = *ip++;
+                    size_t ll = tk >> ML_BITS;
+                    size_t const addl = read_variable_length(&ip, iend - RUN_MASK);
+                    if (addl == rvl_error) goto _output_error;
+                    ll += addl;
+                    if ((ll + 80 > (size_t)(oend - op)) || (ll + 64 > (size_t)(iend - ip))) {
+                        ip = tokenPos;
+                        goto safe_decode;
+                    }
+                    {   BYTE* const cpy = op + ll;
+                      #if LZ4_WILDCOPY64
+                        LZ4_wildCopy64(op, ip, cpy);
+                      #else
+                        LZ4_wildCopy32(op, ip, cpy);
+                      #endif
+                        ip += ll; op = cpy;
+                    }
+                    offset = LZ4_readLE16(ip); ip += 2;
+                    match = op - offset;
+                    ml = (size_t)(tk & ML_MASK) + MINMATCH;
+                    if (ml == ML_MASK + MINMATCH) goto pipe_long_ml;
+                    if ((offset >= 8) && ((dict == withPrefix64k) || (match >= lowPrefix))) {
+                        LZ4_copy18(op, match);
+                        op += ml;
+                        goto pipe_reload;
+                    }
+                }
+                pipe_small_off:
+                    if ((dict == noDict) && unlikely(match < lowPrefix)) goto _offset_error;
+                    LZ4_memcpy_using_offset(op, match, op + ml, offset);
+                    op += ml;
+                    goto pipe_reload;
+
+                pipe_long_ml: {
+                    if ((dict == noDict) && unlikely(match < lowPrefix)) goto _offset_error;
+                    {   unsigned const s = *ip++;
+                        ml = ML_MASK + MINMATCH + s;
+                        if (likely((s <= 45) && (offset >= 32))) {
+                            LZ4_memcpy(op, match, 32);
+                            LZ4_memcpy(op + 32, match + 32, 32);
+                            op += ml;
+                            goto pipe_reload;
+                        }
+                        if (unlikely(s == 255)) {
+                            size_t const addl = read_variable_length(&ip, iend - (1 + LASTLITERALS));
+                            if (addl == rvl_error) goto _output_error;
+                            ml += addl;
+                        }
+                        if (unlikely(ml > (size_t)(oend - op) - FASTLOOP_SAFE_DISTANCE)) {
+                            goto safe_match_copy;
+                        }
+                        {   BYTE* const cpy = op + ml;
+                            if (unlikely(offset < 16)) {
+                                LZ4_memcpy_using_offset(op, match, cpy, offset);
+                            #if LZ4_WILDCOPY64
+                            } else if (offset >= 64) {
+                                LZ4_wildCopy64(op, match, cpy);
+                            #endif
+                            } else {
+                                LZ4_wildCopy32(op, match, cpy);
+                            }
+                            op = cpy;
+                        }
+                        goto pipe_reload;
+                    }
+                }
+                }
+            pipe_handoff_p64k:
+                if ((dict == noDict) && (op < realFastOend) && (ip < fastIend)) {
+                    int const rem = partialDecoding
+                        ? LZ4_decompress_safe_partial_withPrefix64k((const char*)ip, (char*)op, (int)(iend - ip), (int)(oend - op), (int)(oend - op))
+                        : LZ4_decompress_safe_withPrefix64k((const char*)ip, (char*)op, (int)(iend - ip), (int)(oend - op));
+                    return (rem < 0) ? rem : (int)(op - (BYTE*)dst) + rem;
+                }
+            pipe_exit_oend:
+                goto safe_decode;
+            }
+        }
+#endif
         /* Ring buffer restarting at its beginning : the oldest referenced history (max distance behind op)
          * lies in the external dictionary, ahead of op, always at the same distance.
          * Rings sized with the former LZ4_DECODER_RING_BUFFER_SIZE() (margin 14, up to v1.10.0)
