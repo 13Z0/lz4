@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Benchmark ARM64 / Apple Silicon decompression variants on top of dev (PR #2352):
-#   0_dev            : current lib/lz4.c (C90, includes #2352)
-#   1_pipe2_c90      : pure C90 2x speculative pipelined fast-loop (Lean-compatible)
-#   2_neon_bl16_1x   : #2352 (1x) + ARM64 NEON vqtbl1q_u8 branchless (<16)
-#   3_pipe2_neon_muo : 1_pipe2_c90 + ARM64 NEON vqtbl1q_u8 on offset < 8
-#   4_pipe2_neon_bl16: 1_pipe2_c90 + ARM64 NEON vqtbl1q_u8 branchless (<16)
+# Benchmark targeted ARM64 / Apple Silicon decompression variants on top of dev (PR #2352):
+#   0_dev                 : current lib/lz4.c (C90, includes #2352)
+#   1_noinline_muo_c90    : 0_dev + LZ4_FORCE_NOINLINE on LZ4_memcpy_using_offset (pure C90)
+#   2_neon_muo_only       : 0_dev + ARM64 NEON vqtbl1q_u8 in LZ4_memcpy_using_offset only
+#   3_pipe2_tight_c90     : 0_dev + dedicated tight inner 2x-pipelined loop (pure C90, Lean-compatible)
+#   4_pipe2_tight_neon_muo: 3_pipe2_tight_c90 + ARM64 NEON vqtbl1q_u8 in LZ4_memcpy_using_offset
 #
 # Usage:
-#   ROUNDS=5 tests/bench/bench-arm64-dec.sh /path/to/silesia.tar
+#   ROUNDS=5 PASSES=5 tests/bench/bench-arm64-dec.sh /path/to/silesia.tar
 set -euo pipefail
 
 CORPUS="${1:-${CORPUS:-silesia.tar}}"
@@ -67,28 +67,15 @@ static const unsigned char k_lz4_neon_step16[16] = {
 #endif
 """
 
-NEON_HELPERS = r"""
-#if LZ4_HAVE_ARM64_NEON
-LZ4_FORCE_INLINE void LZ4_neon_copy18_bl16(BYTE* op, const BYTE* match, size_t offset)
-{
-    size_t const idx = (offset < 16) ? offset : 0;
-    uint8x16_t const raw = vld1q_u8(match);
-    uint8x16_t const sh  = vld1q_u8(k_lz4_neon_shuf16[idx]);
-    uint8x16_t const v0  = vqtbl1q_u8(raw, sh);
-    const BYTE* const tail = (offset < 16) ? (op + 16 - k_lz4_neon_step16[offset]) : (match + 16);
-    vst1q_u8(op, v0);
-    LZ4_memcpy(op + 16, tail, 2);
-}
-#endif
-"""
-
 i_muo = base.find("LZ4_FORCE_INLINE void\nLZ4_memcpy_using_offset(")
 i_muo_end = base.find("\n}", i_muo) + 2
 assert i_muo > 0 and i_muo_end > i_muo
 orig_muo = base[i_muo:i_muo_end]
 
+noinline_muo = orig_muo.replace("LZ4_FORCE_INLINE void", "LZ4_FORCE_NOINLINE void", 1)
+
 neon_muo = r"""#if LZ4_HAVE_ARM64_NEON
-LZ4_FORCE_INLINE void
+LZ4_FORCE_NOINLINE void
 LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
 {
     if (unlikely(offset == 0)) {
@@ -113,7 +100,7 @@ LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const si
     }
 }
 #else
-""" + orig_muo + "\n#endif\n" + NEON_HELPERS
+""" + orig_muo + "\n#endif\n"
 
 A_FAST_LOOP = """        DEBUGLOG(6, "using fast decode loop");
         if (likely(ip < fastIend) && likely(op < fastOend)) do {
@@ -122,129 +109,78 @@ A_FAST_LOOP = """        DEBUGLOG(6, "using fast decode loop");
             BYTE* cpy;"""
 assert A_FAST_LOOP in base
 
-A_SHORT_MATCH = """                if (likely(offset >= 8)) {
-                    if ((dict == withPrefix64k) || ((dict == noDict) && likely(match >= lowPrefix))) {
-                        assert(match >= lowPrefix);
-                        assert(match <= op);
-                        assert(op + 18 <= oend);
-                        LZ4_copy18(op, match);
-                        op += ml;
-                        continue;
-                    }"""
-A_SHORT_FULL_END = """                if (unlikely(op + ml >= fastOend)) {"""
-i_sf0 = base.find(A_SHORT_MATCH)
-i_sf1 = base.find(A_SHORT_FULL_END, i_sf0)
-assert i_sf0 > 0 and i_sf1 > i_sf0
-orig_short_full = base[i_sf0:i_sf1]
-
-NEON_SHORT_1X = r"""#if LZ4_HAVE_ARM64_NEON
-                if (likely(offset != 0)) {
-                    if ((dict == withPrefix64k) || ((dict == noDict) && likely((size_t)(op - lowPrefix) >= offset))) {
-                        LZ4_neon_copy18_bl16(op, match, offset);
-                        op += ml;
-                        continue;
-                    }
-                    if ((dict == usingExtDict) && likely(offset >= 8)) {
-                        if (unlikely((uptrval)match < dictFloor)) goto _offset_error;
-                        {   uptrval const inDict = (uptrval)lowPrefix - (uptrval)match;
-                            if (likely((uptrval)(inDict - 1) >= 17)) {
-                                const BYTE* const m = (match < lowPrefix) ? (dictEnd - inDict) : match;
-                                LZ4_copy18(op, m);
-                                op += ml;
-                                continue;
-                            }
-                        }
-                    }
-                }
-#else
-""" + orig_short_full + "#endif\n"
-
-def make_pipe2_block(use_neon_bl16):
-    if use_neon_bl16:
-        cond_off0  = "(off0 != 0)"
-        cond_off1  = "(off1 != 0)"
-        copy_m0    = "#if LZ4_HAVE_ARM64_NEON\n                        LZ4_neon_copy18_bl16(op0m, op0m - off0, off0);\n#else\n                        LZ4_copy18(op0m, op0m - off0);\n#endif"
-        copy_m1    = "#if LZ4_HAVE_ARM64_NEON\n                            LZ4_neon_copy18_bl16(op1m, op1m - off1, off1);\n#else\n                            LZ4_copy18(op1m, op1m - off1);\n#endif"
-        off_guard  = "#if !LZ4_HAVE_ARM64_NEON\n                    if (unlikely(off0 < 8)) goto pipe_single;\n#endif"
-        off1_guard = "#if !LZ4_HAVE_ARM64_NEON\n                            if (unlikely(off1 < 8)) { ip = ip1; op = op1; continue; }\n#endif"
-    else:
-        cond_off0  = "(off0 >= 8)"
-        cond_off1  = "(off1 >= 8)"
-        copy_m0    = "                        LZ4_copy18(op0m, op0m - off0);"
-        copy_m1    = "                            LZ4_copy18(op1m, op1m - off1);"
-        off_guard  = ""
-        off1_guard = ""
-
-    return f"""        DEBUGLOG(6, "using fast decode loop");
-        {{   const BYTE* const pipeIend = ((iend - ip) > 48) ? (iend - 48) : ip;
+# Tight, self-contained inner 2x-pipelined loop for short sequences (like exp-dec-pipe1,
+# which won +11..14% on Apple M1 Pro): loops strictly on itself with zero cold-code bloat,
+# and falls through to the existing #2352 fast loop whenever a long/small-offset sequence occurs.
+PIPE2_TIGHT = """        DEBUGLOG(6, "using fast decode loop");
+        {   const BYTE* const pipeIend = ((iend - ip) > 48) ? (iend - 48) : ip;
             const BYTE* const pipeOend = ((fastOend - op) > 32) ? (fastOend - 32) : op;
-        if (likely(ip < pipeIend) && likely(op < pipeOend)) do {{
+        if (likely(ip < fastIend) && likely(op < fastOend)) do {
             unsigned token;
             size_t ll;   /* literal length */
             BYTE* cpy;
-            if ((dict != usingExtDict) && (incompleteInput == complete_input)) {{
-                unsigned const t0 = ip[0];
-                size_t const ll0 = t0 >> ML_BITS;
-                size_t const ml0 = t0 & ML_MASK;
-                if (likely((ll0 != RUN_MASK) & (ml0 != ML_MASK))) {{
-                    size_t const off0 = LZ4_readLE16(ip + 1 + ll0);
-                    const BYTE* const ip1 = ip + 3 + ll0;
-                    unsigned const t1 = ip1[0];
-                    size_t const ll1 = t1 >> ML_BITS;
-                    size_t const ml1 = t1 & ML_MASK;
-                    BYTE* const op0m = op + ll0;
-                    BYTE* const op1  = op0m + ml0 + MINMATCH;
-                    {off_guard}
-                    if (likely({cond_off0}) && ((dict == withPrefix64k) || likely((size_t)(op0m - lowPrefix) >= off0))) {{
+            if ((dict != usingExtDict) && (incompleteInput == complete_input)) {
+                while (likely((ip < pipeIend) & (op < pipeOend))) {
+                    unsigned const t0 = ip[0];
+                    size_t const ll0 = t0 >> ML_BITS;
+                    size_t const ml0 = t0 & ML_MASK;
+                    if (unlikely((ll0 == RUN_MASK) | (ml0 == ML_MASK))) break;
+                    {   size_t const off0 = LZ4_readLE16(ip + 1 + ll0);
+                        const BYTE* const ip1 = ip + 3 + ll0;
+                        unsigned const t1 = ip1[0];
+                        size_t const ll1 = t1 >> ML_BITS;
+                        size_t const ml1 = t1 & ML_MASK;
+                        BYTE* const op0m = op + ll0;
+                        BYTE* const op1  = op0m + ml0 + MINMATCH;
+                        if (unlikely(off0 < 8)) break;
+                        if ((dict == noDict) && unlikely((size_t)(op0m - lowPrefix) < off0)) break;
                         LZ4_memcpy(op, ip + 1, 16);
-{copy_m0}
-                        if (likely((ll1 != RUN_MASK) & (ml1 != ML_MASK))) {{
-                            size_t const off1 = LZ4_readLE16(ip1 + 1 + ll1);
+                        LZ4_copy18(op0m, op0m - off0);
+                        if (unlikely((ll1 == RUN_MASK) | (ml1 == ML_MASK))) {
+                            ip = ip1; op = op1; break;
+                        }
+                        {   size_t const off1 = LZ4_readLE16(ip1 + 1 + ll1);
                             BYTE* const op1m = op1 + ll1;
-                            {off1_guard}
-                            if (likely({cond_off1}) && ((dict == withPrefix64k) || likely((size_t)(op1m - lowPrefix) >= off1))) {{
-                                LZ4_memcpy(op1, ip1 + 1, 16);
-{copy_m1}
-                                ip = ip1 + 3 + ll1;
-                                op = op1m + ml1 + MINMATCH;
-                                continue;
-                            }}
-                        }}
-                        ip = ip1;
-                        op = op1;
-                        continue;
-                    }}
-                }}
-            }}
-        pipe_single: (void)0;"""
+                            if (unlikely(off1 < 8)
+                              || ((dict == noDict) && unlikely((size_t)(op1m - lowPrefix) < off1))) {
+                                ip = ip1; op = op1; break;
+                            }
+                            LZ4_memcpy(op1, ip1 + 1, 16);
+                            LZ4_copy18(op1m, op1m - off1);
+                            ip = ip1 + 3 + ll1;
+                            op = op1m + ml1 + MINMATCH;
+                        }
+                    }
+                }
+                if (unlikely((ip >= fastIend) | (op >= fastOend))) break;
+            }"""
 
 A_FAST_WHILE = """        } while (likely((ip < fastIend) & (op < fastOend)));   }"""
 assert A_FAST_WHILE in base
 
-def wrap_pipe(src, use_neon_bl16):
-    s = src.replace(A_FAST_LOOP, make_pipe2_block(use_neon_bl16), 1)
-    s = s.replace(A_FAST_WHILE, """        } while (likely((ip < pipeIend) & (op < pipeOend)));
+def wrap_pipe_tight(src):
+    s = src.replace(A_FAST_LOOP, PIPE2_TIGHT, 1)
+    s = s.replace(A_FAST_WHILE, """        } while (likely((ip < fastIend) & (op < fastOend)));
         }   }""", 1)
     return s
 
 v0 = base
-v1 = wrap_pipe(base, use_neon_bl16=False)
-v2 = NEON_HEADER + base.replace(orig_muo, neon_muo, 1).replace(orig_short_full, NEON_SHORT_1X, 1)
-v3 = NEON_HEADER + wrap_pipe(base.replace(orig_muo, neon_muo, 1), use_neon_bl16=False)
-v4 = NEON_HEADER + wrap_pipe(base.replace(orig_muo, neon_muo, 1).replace(orig_short_full, NEON_SHORT_1X, 1), use_neon_bl16=True)
+v1 = base.replace(orig_muo, noinline_muo, 1)
+v2 = NEON_HEADER + base.replace(orig_muo, neon_muo, 1)
+v3 = wrap_pipe_tight(base)
+v4 = NEON_HEADER + wrap_pipe_tight(base.replace(orig_muo, neon_muo, 1))
 
 for tag, content in [
-    ("0_dev",             v0),
-    ("1_pipe2_c90",       v1),
-    ("2_neon_bl16_1x",    v2),
-    ("3_pipe2_neon_muo",  v3),
-    ("4_pipe2_neon_bl16", v4),
+    ("0_dev",                  v0),
+    ("1_noinline_muo_c90",     v1),
+    ("2_neon_muo_only",        v2),
+    ("3_pipe2_tight_c90",      v3),
+    ("4_pipe2_tight_neon_muo", v4),
 ]:
     (out / f"lz4_{tag}.c").write_text(content)
 print("Generated 5 lz4.c variants OK.")
 PYEOF
 
-# Build lightweight in-memory frame decompression driver (eliminates repeated compression time!)
 cat << 'CEOF' > "$TMPDIR/dec_bench.c"
 #include <stdio.h>
 #include <stdlib.h>
@@ -286,7 +222,6 @@ int main(int argc, char** argv) {
     opts.stableDst = 1;
     opts.skipChecksums = (unsigned)skipCksum;
 
-    /* 1 warmup pass */
     {   size_t sl = csz, dl = dcap;
         size_t r = LZ4F_decompress(dctx, dbuf, &dl, cbuf, &sl, &opts);
         if (r != 0) { fprintf(stderr, "dec err: %s\n", LZ4F_getErrorName(r)); return 6; }
@@ -312,7 +247,7 @@ int main(int argc, char** argv) {
 }
 CEOF
 
-VARIANTS="0_dev 1_pipe2_c90 2_neon_bl16_1x 3_pipe2_neon_muo 4_pipe2_neon_bl16"
+VARIANTS="0_dev 1_noinline_muo_c90 2_neon_muo_only 3_pipe2_tight_c90 4_pipe2_tight_neon_muo"
 PROG_SRCS=$(ls "$ROOT"/programs/*.c | grep -v fuzz)
 
 echo "Building reference lz4 CLI (for 1-shot compression) + 5 dec_bench binaries..."
@@ -331,7 +266,7 @@ echo "All binaries built cleanly!"
 
 if [ "$RUN_UNITTEST" = "1" ]; then
     echo "Running unittest_lz4 on each variant (safety & differential oracle)..."
-    for v in 1_pipe2_c90 2_neon_bl16_1x 3_pipe2_neon_muo 4_pipe2_neon_bl16; do
+    for v in 1_noinline_muo_c90 2_neon_muo_only 3_pipe2_tight_c90 4_pipe2_tight_neon_muo; do
         $CC -O2 -I"$ROOT/lib" -I"$ROOT/programs" -I"$ROOT/tests/unit" -I"$ROOT/tests/tools" -DLZ4_DISABLE_DEPRECATE_WARNINGS \
             "$ROOT/tests/unit/unittest.c" "$ROOT/tests/unit/unittest_lz4.c" \
             "$ROOT/tests/tools/datagen.c" "$TMPDIR/lz4_${v}.c" \
@@ -357,7 +292,7 @@ tmpdir = sys.argv[1]
 rounds = int(sys.argv[2])
 passes = sys.argv[3]
 
-variants = ["0_dev", "1_pipe2_c90", "2_neon_bl16_1x", "3_pipe2_neon_muo", "4_pipe2_neon_bl16"]
+variants = ["0_dev", "1_noinline_muo_c90", "2_neon_muo_only", "3_pipe2_tight_c90", "4_pipe2_tight_neon_muo"]
 modes = [
     ("-1  (fast, BD5)",       f"{tmpdir}/m_1.lz4"),
     ("-4  (HC-4, BD5)",       f"{tmpdir}/m_4.lz4"),
@@ -369,7 +304,7 @@ modes = [
 
 for skip_ck, desc in [(1, "pure decode (skipChecksums=1)"), (0, "full frame w/ XXH32 checksum (skipChecksums=0)")]:
     print(f"\n=== Decompression Benchmark: {desc} — ABBA {rounds} rounds x {passes} passes ===", flush=True)
-    hdr = f"{'Mode':<22s} | {'0_dev':>9s} | " + " | ".join(f"{v:>17s}" for v in variants[1:])
+    hdr = f"{'Mode':<22s} | {'0_dev':>9s} | " + " | ".join(f"{v:>22s}" for v in variants[1:])
     print(hdr)
     print("-" * len(hdr))
     for label, fpath in modes:
@@ -386,6 +321,6 @@ for skip_ck, desc in [(1, "pure decode (skipChecksums=1)"), (0, "full frame w/ X
                 samples[v].append(mbs)
         med = {v: statistics.median(samples[v]) for v in variants}
         base = med["0_dev"]
-        cols = [f"{med[v]:7.1f} ({(med[v]/base-1)*100:+6.2f}%)" for v in variants[1:]]
+        cols = [f"{med[v]:12.1f} ({(med[v]/base-1)*100:+6.2f}%)" for v in variants[1:]]
         print(f"{label:<22s} | {base:9.1f} | " + " | ".join(cols), flush=True)
 PYEOF
