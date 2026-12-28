@@ -91,7 +91,11 @@ neon_muo = r"""#if LZ4_HAVE_ARM64_NEON
 LZ4_FORCE_INLINE void
 LZ4_memcpy_using_offset(BYTE* dstPtr, const BYTE* srcPtr, BYTE* dstEnd, const size_t offset)
 {
-    if (offset < 16) {
+    if (unlikely(offset == 0)) {
+        uint8x16_t const z = vdupq_n_u8(0);
+        BYTE* d = dstPtr;
+        while (d < dstEnd) { vst1q_u8(d, z); d += 16; }
+    } else if (offset < 16) {
         uint8x16_t const raw = vld1q_u8(srcPtr);
         uint8x16_t const v   = vqtbl1q_u8(raw, vld1q_u8(k_lz4_neon_shuf16[offset]));
         size_t const step    = k_lz4_neon_step16[offset];
